@@ -35,36 +35,61 @@ func intakeExec(ctx context.Context, h engine.Host, cmd string) (string, error) 
 	return strings.TrimSpace(out.Output), nil
 }
 
-// Prepare runs once per task, before semantic routing. The scratch files live
-// inside the task container and stay out of its deliverable directories.
+// Prepare runs intake alone for callers that only need a draft.
 func Prepare(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Task, error) {
-	docs, err := workflow.ReadLibrary(files, "preparation")
+	prepared, _, err := runIntake(ctx, h, t, "instruction-intake", "")
+	return prepared, err
+}
+
+// PrepareReviewed runs an independent review against the original task. Each
+// phase writes to its own scratch directory, preserving the draft for comparison.
+func PrepareReviewed(ctx context.Context, h *engine.ToolLoop, t engine.Task, newSession func(context.Context) error) (engine.Task, error) {
+	_, draft, err := runIntake(ctx, h, t, "instruction-intake", "")
 	if err != nil {
 		return t, err
 	}
-	if len(docs) != 1 {
-		return t, fmt.Errorf("expected one preparation workflow")
+	if err := newSession(ctx); err != nil {
+		return t, err
+	}
+	reviewed, _, err := runIntake(ctx, h, t, "intake-review", "Read the entire draft at "+draft+" and verify it against the original task and supplied sources.")
+	return reviewed, err
+}
+
+func runIntake(ctx context.Context, h *engine.ToolLoop, t engine.Task, phase, guidance string) (engine.Task, string, error) {
+	docs, err := workflow.ReadLibrary(files, "preparation")
+	if err != nil {
+		return t, "", err
+	}
+	var doc *workflow.Workflow
+	for _, candidate := range docs {
+		if candidate.Name == phase {
+			doc = candidate
+			break
+		}
+	}
+	if doc == nil {
+		return t, "", fmt.Errorf("missing preparation workflow %s", phase)
 	}
 	dir, err := intakeExec(ctx, h, "mktemp -d /tmp/rivet-intake.XXXXXXXX")
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	if !strings.HasPrefix(dir, "/tmp/rivet-intake.") || strings.ContainsAny(dir, " \t\r\n") {
-		return t, fmt.Errorf("invalid intake directory")
+		return t, "", fmt.Errorf("invalid intake directory")
 	}
 	schema, err := files.ReadFile("intake.schema.json")
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	script, err := files.ReadFile("check_intake.py")
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	// Keep the provider declaration portable; the task-side validator applies
 	// the canonical schema, including constraints the model API may not enforce.
 	var params map[string]interface{}
 	if err = json.Unmarshal(schema, &params); err != nil {
-		return t, err
+		return t, "", err
 	}
 	delete(params, "$schema")
 	props := params["properties"].(map[string]interface{})
@@ -74,12 +99,12 @@ func Prepare(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Tas
 	local := *h
 	for _, tool := range local.Catalog {
 		if tool.Name == name {
-			return t, fmt.Errorf("duplicate tool %s", name)
+			return t, "", fmt.Errorf("duplicate tool %s", name)
 		}
 	}
 	declaration, err := json.Marshal(params)
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	local.Catalog = append(append([]engine.Tool(nil), local.Catalog...), engine.Tool{Name: name, Description: "Validate the intake fields and file catalog in the task workspace, then atomically save intake.json. Correct any returned issues and call again.", Schema: declaration})
 	type receipt struct {
@@ -119,16 +144,16 @@ func Prepare(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Tas
 		return json.RawMessage(raw), nil
 	}
 	contract := "Call save_intake with the report fields as native arguments. Correct its issues until it returns ok=true, then call workflow_finish."
-	if _, err = local.RunDocument(ctx, docs[0], t, contract); err != nil {
-		return t, err
+	if _, err = local.RunDocument(ctx, doc, t, guidance+" "+contract); err != nil {
+		return t, "", err
 	}
 	if saved.Summary == "" {
 		_, err = local.Turn(ctx, engine.Turn{Tools: true, Prompt: "The workflow ended without a successful save_intake call. " + contract + " This correction turn can end immediately after a successful save."})
 		if err != nil {
-			return t, err
+			return t, "", err
 		}
 		if saved.Summary == "" {
-			return t, fmt.Errorf("intake ended without a validated save_intake result")
+			return t, "", fmt.Errorf("intake ended without a validated save_intake result")
 		}
 	}
 	var targets []string
@@ -136,5 +161,5 @@ func Prepare(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Tas
 		targets = append(targets, d.Target)
 	}
 	t.Instruction += "\n\nPreparation notes (derived from the task):\n" + saved.Summary + "\nObjectives: " + strings.Join(saved.Objectives, "; ") + "\nDeliverables: " + strings.Join(targets, "; ") + "\nRead " + dir + "/intake.json for the plan, constraints, source catalog and open issues. Coverage check: OK"
-	return t, nil
+	return t, dir + "/intake.json", nil
 }
