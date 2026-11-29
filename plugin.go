@@ -12,7 +12,7 @@ import (
 	"github.com/zhhrozhh/rivet-engine/workflow"
 )
 
-//go:embed workflows preparation validate_delivery.py check_intake.py intake.schema.json task_plan.py task_plan.schema.json
+//go:embed workflows preparation validate_delivery.py check_intake.py intake.schema.json task_plan.py task_plan.schema.json task_review.py task_review.schema.json
 var files embed.FS
 
 func Register(r *engine.Registry) error {

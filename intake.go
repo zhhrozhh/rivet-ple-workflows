@@ -3,6 +3,7 @@ package pleworkflows
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -42,13 +43,19 @@ func Prepare(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Tas
 }
 
 func PrepareExecution(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Task, error) {
+	t, _, err := PlanExecution(ctx, h, t)
+	return t, err
+}
+
+// PlanExecution also returns the task-local directory for independent review.
+func PlanExecution(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Task, string, error) {
 	t, dir, err := prepareIntake(ctx, h, t)
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	docs, err := workflow.ReadLibrary(files, "workflows")
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	var workers []string
 	for _, doc := range docs {
@@ -57,11 +64,11 @@ func PrepareExecution(ctx context.Context, h *engine.ToolLoop, t engine.Task) (e
 	// The same catalog is presented to the planner and checked at save time.
 	catalog, err := json.Marshal(map[string][]string{"workers": workers, "apps": append([]string{}, t.Tools...)})
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	compiler, err := files.ReadFile("task_plan.py")
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	transform := string(compiler) + "\ncatalog=json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(catalog) + "'))" + `
 def prepare_plan(report):
@@ -73,10 +80,33 @@ prepare = prepare_plan
 	guide := "Read " + dir + "/intake.json. Available dispatch targets: " + string(catalog)
 	_, err = saveWorkflow(ctx, h, t, dir, "task-planning", "task_plan", guide, transform)
 	if err != nil {
-		return t, err
+		return t, "", err
 	}
 	t.Instruction += "\nUse the validated task graph at " + output + ". Execute baseline tasks in dependency order; verify each output against its checks and publish the baseline before refinement."
-	return t, nil
+	return t, dir, nil
+}
+
+// ReviewTaskPlan reads a saved plan in a separate session and writes only the review handoff.
+func ReviewTaskPlan(ctx context.Context, h *engine.ToolLoop, original engine.Task, dir string) (string, error) {
+	script, err := files.ReadFile("task_review.py")
+	if err != nil {
+		return "", err
+	}
+	hash, err := intakeExec(ctx, h, "python3 -c "+quote("import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())")+quote(dir+"/task_plan.json"))
+	if err != nil {
+		return "", err
+	}
+	digest, err := hex.DecodeString(hash)
+	if err != nil || len(digest) != 32 {
+		return "", fmt.Errorf("invalid task plan fingerprint")
+	}
+	transform := string(script) + "\ndef prepare(report):\n    return validate_review(report, directory, '" + hash + "')\n"
+	guide := "Review " + dir + "/task_plan.json against " + dir + "/intake.json and the original instruction. Return only the issue-list handoff."
+	_, err = saveWorkflow(ctx, h, original, dir, "task_review", "task_review", guide, transform)
+	if err != nil {
+		return "", err
+	}
+	return dir + "/task_review.json", nil
 }
 
 func prepareIntake(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Task, string, error) {
