@@ -106,3 +106,23 @@ func TestSyntheticDispatch(t *testing.T) {
 	}
 	t.Log(report)
 }
+
+func TestVerifierCannotReleaseWithoutPassingReceipt(t *testing.T) {
+	for _, mode := range []string{"omitted", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			n := 0
+			l := engine.ToolLoop{Model: func(context.Context, string, []engine.Tool, []engine.Result) (engine.ModelStep, error) {
+				n++
+				if mode == "failed" && n == 1 {
+					return engine.ModelStep{Calls: []engine.Invocation{{Name: "run_check", Args: json.RawMessage(`{"index":0,"command":"false"}`)}}}, nil
+				}
+				return engine.ModelStep{Text: `{"passed":true,"evidence":"claimed success"}`}, nil
+			}, Execute: func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+				return json.RawMessage(`{"exit_code":1}`), nil
+			}}
+			if _, err := verifyChecks(context.Background(), &l, "test", 1); err == nil {
+				t.Fatal("accepted unverifiable result")
+			}
+		})
+	}
+}
