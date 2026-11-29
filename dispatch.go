@@ -129,6 +129,9 @@ func Dispatch(ctx context.Context, plan, intake json.RawMessage, original engine
 		return l, nil
 	}
 	execute := func(ctx context.Context, id string) error {
+		if _, err := intakeExec(ctx, base, "mkdir -p -- "+quote(path.Join(dir, "tasks", id))); err != nil {
+			return err
+		}
 		l, err := makeLoop(ctx, id, "work")
 		if err != nil {
 			return err

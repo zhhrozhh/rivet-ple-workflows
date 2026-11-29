@@ -29,9 +29,6 @@ func TestSyntheticDispatch(t *testing.T) {
 			goal = "Read the two verified input files and write their sum as an integer."
 		}
 		dest := filepath.Join(dir, "tasks", id, "answer.txt")
-		if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-			t.Fatal(err)
-		}
 		tasks = append(tasks, row{"id": id, "worker": "general", "goal": goal, "inputs": deps, "depends_on": deps,
 			"outputs": []row{{"id": id, "path": dest, "contract": "one integer"}}, "checks": []row{{"output": id, "method": "Read and compare integer", "pass_condition": fmt.Sprintf("equals %d", expected)}}})
 	}
