@@ -43,7 +43,10 @@ func Prepare(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Tas
 }
 
 func PrepareExecution(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Task, error) {
-	t, _, err := PlanExecution(ctx, h, t)
+	t, dir, err := PlanExecution(ctx, h, t)
+	if err == nil {
+		t.Instruction += "\nUse the validated task graph at " + dir + "/task_plan.json."
+	}
 	return t, err
 }
 
@@ -53,16 +56,7 @@ func PlanExecution(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engi
 	if err != nil {
 		return t, "", err
 	}
-	docs, err := workflow.ReadLibrary(files, "workflows")
-	if err != nil {
-		return t, "", err
-	}
-	var workers []string
-	for _, doc := range docs {
-		workers = append(workers, doc.Name)
-	}
-	// The same catalog is presented to the planner and checked at save time.
-	catalog, err := json.Marshal(map[string][]string{"workers": workers, "apps": append([]string{}, t.Tools...)})
+	catalog, err := dispatchCatalog(t)
 	if err != nil {
 		return t, "", err
 	}
@@ -76,14 +70,56 @@ def prepare_plan(report):
     return compile_tasks(report, intake, directory, catalog['workers'], catalog['apps'])
 prepare = prepare_plan
 `
-	output := dir + "/task_plan.json"
 	guide := "Read " + dir + "/intake.json. Available dispatch targets: " + string(catalog)
 	_, err = saveWorkflow(ctx, h, t, dir, "task-planning", "task_plan", guide, transform)
 	if err != nil {
 		return t, "", err
 	}
-	t.Instruction += "\nUse the validated task graph at " + output + ". Execute baseline tasks in dependency order; verify each output against its checks and publish the baseline before refinement."
 	return t, dir, nil
+}
+
+func dispatchCatalog(t engine.Task) ([]byte, error) {
+	docs, err := workflow.ReadLibrary(files, "workflows")
+	if err != nil {
+		return nil, err
+	}
+	var workers []string
+	for _, doc := range docs {
+		workers = append(workers, doc.Name)
+	}
+	// The same catalog is presented to the planner and checked at save time.
+	catalog, err := json.Marshal(map[string][]string{"workers": workers, "apps": append([]string{}, t.Tools...)})
+	return catalog, err
+}
+
+func FinalizeTaskPlan(ctx context.Context, h *engine.ToolLoop, t engine.Task, dir string) (string, error) {
+	catalog, err := dispatchCatalog(t)
+	if err != nil {
+		return "", err
+	}
+	var parts []string
+	for _, name := range []string{"task_plan.py", "task_review.py", "finalize.py"} {
+		b, err := files.ReadFile(name)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, string(b))
+	}
+	schema, err := files.ReadFile("task_plan.schema.json")
+	if err != nil {
+		return "", err
+	}
+	hash, err := artifactFingerprint(ctx, h, dir+"/task_review.json")
+	if err != nil {
+		return "", err
+	}
+	transform := strings.Join(parts, "\n") + "\nplan_schema=json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(schema) + "'))\ncatalog=json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(catalog) + "'))\ndef prepare(report):\n    return finalize(report,directory,'" + hash + "',plan_schema,catalog)\n"
+	guide := "Read intake.json, task_plan.json and task_review.json in " + dir + ". For this adjudication, set aside first-delivery step-count timing: do not introduce or revise the plan on that basis. Keep unrelated safety, correctness and publication checks in scope."
+	_, err = saveWorkflow(ctx, h, t, dir, "task_finalize", "final_task_plan", guide, transform)
+	if err != nil {
+		return "", err
+	}
+	return dir + "/final_task_plan.json", nil
 }
 
 // ReviewTaskPlan reads a saved plan in a separate session and writes only the review handoff.
@@ -92,13 +128,9 @@ func ReviewTaskPlan(ctx context.Context, h *engine.ToolLoop, original engine.Tas
 	if err != nil {
 		return "", err
 	}
-	hash, err := intakeExec(ctx, h, "python3 -c "+quote("import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())")+quote(dir+"/task_plan.json"))
+	hash, err := artifactFingerprint(ctx, h, dir+"/task_plan.json")
 	if err != nil {
 		return "", err
-	}
-	digest, err := hex.DecodeString(hash)
-	if err != nil || len(digest) != 32 {
-		return "", fmt.Errorf("invalid task plan fingerprint")
 	}
 	transform := string(script) + "\ndef prepare(report):\n    return validate_review(report, directory, '" + hash + "')\n"
 	guide := "Review " + dir + "/task_plan.json against " + dir + "/intake.json and the original instruction. Return only the issue-list handoff."
@@ -107,6 +139,18 @@ func ReviewTaskPlan(ctx context.Context, h *engine.ToolLoop, original engine.Tas
 		return "", err
 	}
 	return dir + "/task_review.json", nil
+}
+
+func artifactFingerprint(ctx context.Context, h *engine.ToolLoop, path string) (string, error) {
+	hash, err := intakeExec(ctx, h, "python3 -c "+quote("import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())")+quote(path))
+	if err != nil {
+		return "", err
+	}
+	digest, err := hex.DecodeString(hash)
+	if err != nil || len(digest) != 32 {
+		return "", fmt.Errorf("invalid task plan fingerprint")
+	}
+	return hash, nil
 }
 
 func prepareIntake(ctx context.Context, h *engine.ToolLoop, t engine.Task) (engine.Task, string, error) {
