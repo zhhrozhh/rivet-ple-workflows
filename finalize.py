@@ -18,7 +18,9 @@ def finalize(submission, directory, review_hash, plan_schema, catalog):
     required = {issue["id"] for issue in review["issues"]}
     decisions = submission["decisions"]
     if len(decisions) != len(required) or {d["issue_id"] for d in decisions} != required:
-        raise ValueError("decisions must cover every review issue ID exactly once")
+        ids = [d["issue_id"] for d in decisions]
+        duplicates = sorted({key for key in ids if ids.count(key) > 1})
+        raise ValueError(f"decisions must cover every review issue ID exactly once: missing={sorted(required-set(ids))}, unknown={sorted(set(ids)-required)}, duplicates={duplicates}")
     fixes = set()
     for d in decisions:
         if d["action"] == "fix":
@@ -31,6 +33,7 @@ def finalize(submission, directory, review_hash, plan_schema, catalog):
             elif ev["source"] != "instruction" and ev["source"] not in sources:
                 raise ValueError(f"{d['issue_id']}: unknown primary evidence source {ev['source']}")
     result = copy.deepcopy(draft)
+    result.pop("first_delivery", None)  # recomputed by the compiler after edits
     for t in result["tasks"]:
         for key in ("depends_on", "exclusive_locks"):
             t.pop(key)
@@ -43,8 +46,9 @@ def finalize(submission, directory, review_hash, plan_schema, catalog):
             raise ValueError(f"{path}: edits must reference fix decisions")
         if not re.fullmatch(r"/tasks/(0|[1-9][0-9]*)/[^/]+(?:/.*)?", path):
             raise ValueError(f"expected a task field pointer: {path}")
-        if any(p == path or p.startswith(path + "/") or path.startswith(p + "/") for p in paths):
-            raise ValueError(f"overlapping edits at {path}")
+        overlap = next((p for p in paths if p == path or p.startswith(path + "/") or path.startswith(p + "/")), None)
+        if overlap is not None:
+            raise ValueError(f"overlapping edits at {path} and {overlap}; inspect list_final_batches for owning batches")
         old = resolve_pointer(result, path)
         parent_path, token = path.rsplit("/", 1)
         parent = resolve_pointer(result, parent_path)
@@ -57,6 +61,13 @@ def finalize(submission, directory, review_hash, plan_schema, catalog):
         applied.update(ids)
     if applied != fixes:
         raise ValueError(f"missing edit for {sorted(fixes - applied)}")
+    if draft.get("schema_version") in ("1.0", "1.1"):
+        plan_schema = copy.deepcopy(plan_schema)
+        plan_schema["properties"]["schema_version"]["enum"] = [draft["schema_version"]]
+    if draft.get("schema_version") == "1.0":
+        checks = plan_schema["properties"]["tasks"]["items"]["properties"]["checks"]["items"]
+        if "rule" in checks["required"]:
+            checks["required"].remove("rule")
     errors = list(schema_errors(result, plan_schema))
     if errors:
         raise ValueError("; ".join(errors[:12]))

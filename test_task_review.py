@@ -39,3 +39,13 @@ class TaskReviewTest(unittest.TestCase):
         self.issue["evidence"][0]["source"] = "outside-catalog"
         with self.assertRaisesRegex(ValueError,"unknown evidence"):
             validate_review(self.report, self.dir, self.digest)
+
+    def test_focused_scope(self):
+        report = {"reviewed_tasks": [], "issues": []}
+        with self.assertRaises(ValueError):
+            validate_review(report, self.dir, self.digest)
+        self.assertEqual(validate_review(report, self.dir, self.digest, focused=True)["review_scope"],
+                         "lesson_patterns_only")
+        report["issues"] = [self.issue]
+        with self.assertRaisesRegex(ValueError, "outside reviewed_tasks"):
+            validate_review(report, self.dir, self.digest, focused=True)
